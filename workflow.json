@@ -1,0 +1,432 @@
+{
+  "name": "UK House Hunt",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## UK House Hunt\nSearches **Rightmove, OnTheMarket and Zoopla** every 2 hours for houses matching your filters and sends each new listing (and every price change) to Telegram, with an Environment Agency flood check.\n\n**Setup**\n1. Create a data table **house_hunt_seen** with columns listing_key, match_key, address, url (text) and property_id, price (number), then pick it in both data table nodes.\n2. Add a Telegram bot credential to the two Telegram nodes.\n3. Edit **Settings**: postcodes, price, beds, filters, chat id.\n4. Optional: run FlareSolverr and set FLARESOLVERR_URL to include Zoopla.",
+        "height": 320,
+        "width": 640,
+        "color": 4
+      },
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -400
+      ],
+      "id": "2cc9ec43-6f65-487c-8580-dd76251dfaea"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 12-22/2 * * *"
+            }
+          ]
+        }
+      },
+      "id": "931dd080-014d-49fa-8653-c4827a4eb3c6",
+      "name": "Every 2 hours (12pm-10pm)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== SETTINGS: edit these =====\nreturn [{ json: {\n  // Where to look: UK postcode districts ('LN6', 'SW11') or full postcodes ('NG24 1AB'). Each is searched\n  // on every site; listings further than MAX_MILES from the nearest one are dropped.\n  AREAS: ['LN6', 'NG24'],\n  MAX_MILES: 5,                 // as the crow flies from the centre of the nearest area\n\n  MIN_PRICE: 200000,\n  MAX_PRICE: 300000,\n  TARGET_PRICE: 300000,         // tie-break when ranking: closest to this first\n  MIN_BEDS: 2,\n  MAX_BEDS: null,               // null = no upper limit\n  MIN_BATHS: 1,                 // listings that don't say how many bathrooms are kept\n  MIN_SQFT: 0,                  // e.g. 900; listings that don't give a floor area are kept\n\n  // Rightmove property types to search: detached, semi-detached, terraced, flat, bungalow, land, park-home\n  PROPERTY_TYPES: ['detached', 'semi-detached', 'terraced'],\n  EXCLUDE_TYPES: 'bungalow|flat|apartment|maisonette|land|plot|park home|mobile|garage|parking', // skipped on every site\n  EXCLUDE_LEASEHOLD: true,      // also drops shared ownership\n\n  RIGHTMOVE_PAGES: 2,           // per area, 24 listings per page, newest first\n  // Zoopla sits behind Cloudflare: give the URL of a FlareSolverr container to include it, or leave blank to skip it\n  FLARESOLVERR_URL: '',         // e.g. 'http://flaresolverr:8191'\n  FLOOD_CHECK: true,            // Environment Agency flood data; England only\n\n  TELEGRAM_CHAT_ID: 'YOUR_TELEGRAM_CHAT_ID'\n} }];\n"
+      },
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ],
+      "id": "41661d7a-d4c8-4590-a17e-bf2b73a680ed"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Searches Rightmove, OnTheMarket and (optionally) Zoopla for every area in Settings, applies the filters,\n// merges the same house listed on several sites, and builds one caption per listing, largest first.\nconst S = $('Settings').first().json;\nconst UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36';\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst qs = o => Object.entries(o).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');\nconst EXCLUDE_TYPES = S.EXCLUDE_TYPES ? new RegExp(S.EXCLUDE_TYPES, 'i') : null;\nconst LEASEHOLD = /leasehold|shared[ _-]?ownership/i;\nconst wantsFlats = (S.PROPERTY_TYPES || []).includes('flat');\n\n// ---------- areas: postcode -> Rightmove location id + centre point (postcodes.io) ----------\nconst AREAS = [];\nconst errors = [];\nfor (const input of S.AREAS || []) {\n  const pc = String(input).toUpperCase().replace(/\\s+/g, ' ').trim();\n  const full = pc.match(/^([A-Z]{1,2}\\d[A-Z\\d]?) ?(\\d[A-Z]{2})$/);\n  const outcode = full ? full[1] : pc;\n  try {\n    const geo = await this.helpers.httpRequest({ url: full ? 'https://api.postcodes.io/postcodes/' + encodeURIComponent(full[1] + full[2]) : 'https://api.postcodes.io/outcodes/' + encodeURIComponent(outcode), json: true, timeout: 20000 });\n    const ta = await this.helpers.httpRequest({ url: 'https://los.rightmove.co.uk/typeahead?' + qs({ query: outcode, limit: 10, exclude: 'STREET' }), headers: { 'User-Agent': UA }, json: true, timeout: 20000 });\n    const m = (ta.matches || []).find(x => x.type === 'OUTCODE' && String(x.displayName).toUpperCase() === outcode);\n    AREAS.push({ name: pc, rightmove: m ? 'OUTCODE^' + m.id : null, slug: outcode.toLowerCase(), centre: { lat: geo.result.latitude, lng: geo.result.longitude } });\n  } catch (e) { errors.push('Area ' + pc + ': ' + e.message + ' (is it a valid UK postcode?)'); }\n}\nif (!AREAS.length) throw new Error('No valid areas: ' + errors.join(' | '));\n\nconst miles = (a, b) => {\n  const R = 3958.8, rad = d => d * Math.PI / 180;\n  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);\n  const h = Math.sin(dLat/2)**2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng/2)**2;\n  return 2 * R * Math.asin(Math.sqrt(h));\n};\nconst nearestMiles = pt => Math.min(...AREAS.map(a => miles(a.centre, pt)));\n// Largest plausible floor area mentioned anywhere in the listing data, in sq ft (null if none)\nconst floorArea = raw => {\n  let best = null;\n  for (const m of JSON.stringify(raw || {}).matchAll(/(\\d[\\d,]*(?:\\.\\d+)?)\\s*(sq\\.?\\s*ft|sqft|square\\s*f(?:ee|oo)t|sq\\.?\\s*m\\b|sqm|m²|m2\\b)/gi)) {\n    const n = parseFloat(m[1].replace(/,/g, ''));\n    const sqft = /f/i.test(m[2]) ? n : n * 10.764;\n    if (sqft >= 300 && sqft <= 5000 && (best === null || sqft > best)) best = sqft;\n  }\n  return best === null ? null : Math.round(best);\n};\nconst getHtml = async url => String(await this.helpers.httpRequest({ url, headers: { 'User-Agent': UA, 'Accept': 'text/html', 'Accept-Language': 'en-GB' }, json: false }));\nconst nextData = html => {\n  const m = html.match(/<script id=\"__NEXT_DATA__\"[^>]*>([\\s\\S]*?)<\\/script>/);\n  if (!m) throw new Error('page layout changed: __NEXT_DATA__ not found');\n  return JSON.parse(m[1]);\n};\n// Same house on several sites -> same key (beds + price + street name)\nconst SUFFIX = /^(road|rd|street|st|lane|ln|avenue|ave|close|cl|drive|dr|way|court|ct|crescent|cres|grove|gardens|gdns|place|pl|walk|view|rise|mews|green|hill)$/;\nconst matchKey = (beds, price, address) => {\n  const seg = String(address).split(',').map(s => s.trim()).find(s => s && !/^(plot|flat|unit|apartment)\\b/i.test(s) && !/^\\d+[a-z]?$/i.test(s)) || '';\n  const words = seg.toLowerCase().replace(/[^a-z ]/g, ' ').trim().split(/\\s+/).filter(Boolean);\n  if (words.length > 1 && SUFFIX.test(words[words.length - 1])) words.pop();\n  return beds + '_' + price + '_' + words.join(' ');\n};\n\nconst listings = [];\nconst add = (l, raw) => {\n  if (!l.id || !l.price || !(l.beds >= S.MIN_BEDS) || l.price < S.MIN_PRICE || l.price > S.MAX_PRICE) return;\n  if (S.MAX_BEDS && l.beds > S.MAX_BEDS) return;\n  if (EXCLUDE_TYPES && EXCLUDE_TYPES.test(l.type || '')) return;\n  const baths = parseInt(l.baths, 10);\n  if (!isNaN(baths) && baths < S.MIN_BATHS) return;\n  if (S.EXCLUDE_LEASEHOLD && LEASEHOLD.test(JSON.stringify(raw || {}))) return;\n  const sqft = floorArea(raw);\n  if (sqft !== null && sqft < (S.MIN_SQFT || 0)) return;\n  const dist = (l.lat && l.lng) ? nearestMiles({ lat: l.lat, lng: l.lng }) : null;\n  if (dist !== null && dist > S.MAX_MILES) return;\n  listings.push({ ...l, dist, sqft });\n};\n\n// ---------- Rightmove ----------\nfor (const area of AREAS.filter(a => a.rightmove)) {\n  try {\n    for (let page = 0; page < S.RIGHTMOVE_PAGES; page++) {\n      const html = await getHtml('https://www.rightmove.co.uk/property-for-sale/find.html?' + qs({\n        locationIdentifier: area.rightmove, radius: '0.0', minBedrooms: S.MIN_BEDS, maxBedrooms: S.MAX_BEDS, minPrice: S.MIN_PRICE, maxPrice: S.MAX_PRICE,\n        propertyTypes: (S.PROPERTY_TYPES || []).join(','), includeSSTC: 'false', sortType: '6', channel: 'BUY', index: String(page * 24),\n        tenureTypes: S.EXCLUDE_LEASEHOLD ? 'FREEHOLD,SHARE_OF_FREEHOLD' : '', dontShow: 'sharedOwnership,retirement'\n      }));\n      const props = nextData(html)?.props?.pageProps?.searchResults?.properties || [];\n      for (const p of props) {\n        add({\n          site: 'Rightmove', id: 'rm_' + p.id, price: p.price?.amount ?? 0,\n          priceText: p.price?.displayPrices?.[0]?.displayPrice, qualifier: p.price?.displayPrices?.[0]?.displayPriceQualifier,\n          beds: p.bedrooms, baths: p.bathrooms, type: p.propertySubType,\n          address: String(p.displayAddress || '').replace(/\\s*[\\r\\n]+\\s*/g, ' ').replace(/,\\s*,/g, ',').trim(),\n          lat: p.location?.latitude, lng: p.location?.longitude,\n          reduced: p.listingUpdate?.listingUpdateReason === 'price_reduced', agent: p.customer?.branchDisplayName,\n          photo: p.images?.[0]?.srcUrl,\n          url: 'https://www.rightmove.co.uk/properties/' + p.id\n        }, p);\n      }\n      if (props.length < 24) break; // no more pages\n      await sleep(1500 + Math.random() * 1500);\n    }\n  } catch (e) { errors.push('Rightmove ' + area.name + ': ' + e.message); }\n  await sleep(1000 + Math.random() * 1000);\n}\n\n// ---------- OnTheMarket ----------\nfor (const area of AREAS) {\n  try {\n    const html = await getHtml('https://www.onthemarket.com/for-sale/property/' + area.slug + '/?' + qs({\n      'min-bedrooms': S.MIN_BEDS, 'max-bedrooms': S.MAX_BEDS, 'min-price': S.MIN_PRICE, 'max-price': S.MAX_PRICE, 'sort-field': 'update_date'\n    }));\n    for (const p of nextData(html)?.props?.pageProps?.initialReduxState?.results?.list || []) {\n      add({\n        site: 'OnTheMarket', id: 'otm_' + p.id, price: parseInt(String(p.price || '').replace(/[^0-9]/g, ''), 10) || 0,\n        priceText: p.price, qualifier: p['price-qualifier'],\n        beds: p.bedrooms, baths: p.bathrooms, type: p['humanised-property-type'] || '',\n        address: p.address, lat: p.location?.lat, lng: p.location?.lon,\n        reduced: /reduced/i.test(p['days-since-added-reduced'] || ''), agent: p.agent?.name,\n        photo: p['cover-image']?.default,\n        url: 'https://www.onthemarket.com' + p['details-url']\n      }, p);\n    }\n  } catch (e) { errors.push('OnTheMarket ' + area.name + ': ' + e.message); }\n  await sleep(1000 + Math.random() * 1000);\n}\n\n// ---------- Zoopla (through FlareSolverr, optional) ----------\nfor (const area of S.FLARESOLVERR_URL ? AREAS : []) {\n  try {\n    const zurl = 'https://www.zoopla.co.uk/for-sale/' + (wantsFlats ? 'property' : 'houses') + '/' + area.slug + '/?' + qs({\n      beds_min: S.MIN_BEDS, beds_max: S.MAX_BEDS, price_min: S.MIN_PRICE, price_max: S.MAX_PRICE, radius: 0, results_sort: 'newest_listings', search_source: 'refine'\n    });\n    const r = await this.helpers.httpRequest({ method: 'POST', url: S.FLARESOLVERR_URL.replace(/\\/$/, '') + '/v1', body: { cmd: 'request.get', url: zurl, maxTimeout: 60000 }, json: true, timeout: 90000 });\n    if (r?.status !== 'ok') throw new Error('FlareSolverr: ' + (r?.message || 'no response'));\n    const html = String(r.solution?.response || '');\n    // Zoopla embeds its data as Next.js flight chunks: join and unescape them\n    let flight = '';\n    for (const m of html.matchAll(/self\\.__next_f\\.push\\(\\[1,\"((?:[^\"\\\\]|\\\\.)*)\"\\]\\)/g)) {\n      try { flight += JSON.parse('\"' + m[1] + '\"'); } catch (e) {}\n    }\n    const objs = [];\n    let i = 0;\n    while ((i = flight.indexOf('{\"address\":', i)) !== -1) {\n      let depth = 0, j = i, inStr = false;\n      for (; j < flight.length; j++) {\n        const c = flight[j];\n        if (inStr) { if (c === '\\\\') j++; else if (c === '\"') inStr = false; continue; }\n        if (c === '\"') inStr = true; else if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) break; }\n      }\n      try { const o = JSON.parse(flight.slice(i, j + 1)); if (o.listingId) objs.push(o); } catch (e) {}\n      i = j + 1;\n    }\n    if (!objs.length) throw new Error('no listings found (layout change or no results)');\n    const seenZ = new Set();\n    for (const o of objs) {\n      const feats = Array.isArray(o.features) ? o.features : [];\n      const beds = feats.find(f => f.iconId === 'bed')?.content;\n      if (seenZ.has(o.listingId) || beds === undefined) continue; // keep the first full copy\n      seenZ.add(o.listingId);\n      const gallery = Array.isArray(o.gallery) ? o.gallery : [];\n      add({\n        site: 'Zoopla', id: 'zp_' + o.listingId, price: o.priceUnformatted || 0,\n        priceText: o.price, qualifier: o.priceTitle,\n        beds, baths: feats.find(f => f.iconId === 'bath')?.content, type: String(o.propertyType || '').replace(/_/g, ' '),\n        address: o.address, lat: o.pos?.lat, lng: o.pos?.lng,\n        reduced: !!o.priceDrop?.percentageChangeLabel, agent: o.branch?.name,\n        photo: o.image?.src || (gallery[0] ? 'https://lid.zoocdn.com/645/430/' + gallery[0] : ''),\n        url: 'https://www.zoopla.co.uk' + (o.listingUris?.detail || ('/for-sale/details/' + o.listingId + '/'))\n      }, o);\n    }\n  } catch (e) { errors.push('Zoopla ' + area.name + ': ' + e.message); }\n}\n\nconst sources = (S.FLARESOLVERR_URL ? 3 : 2) * AREAS.length;\nif (!listings.length && errors.length >= sources) throw new Error('All sources failed: ' + errors.join(' | '));\n\n// ---------- dedupe across sites (Rightmove, then OnTheMarket, then Zoopla) + format ----------\nconst byKey = new Map();\nfor (const l of listings) {\n  const k = matchKey(l.beds, l.price, l.address);\n  if (!byKey.has(k)) byKey.set(k, { ...l, match_key: k });\n  else if (l.sqft !== null && l.sqft > (byKey.get(k).sqft ?? 0)) byKey.get(k).sqft = l.sqft; // another site may list the size\n}\n// Biggest first, listings with no size last; ties go to the price closest to TARGET_PRICE\nconst target = S.TARGET_PRICE || S.MAX_PRICE;\nconst ranked = [...byKey.values()].sort((a, b) => (b.sqft ?? -1) - (a.sqft ?? -1) || Math.abs(a.price - target) - Math.abs(b.price - target));\nreturn ranked.map(l => {\n  const priceText = l.priceText || ('£' + l.price.toLocaleString('en-GB'));\n  const caption = [\n    (l.reduced ? '📉 ' : '🏠 ') + '<b>' + esc(priceText) + '</b>' + (l.qualifier ? ' <i>(' + esc(l.qualifier) + ')</i>' : ''),\n    '🛏 ' + l.beds + ' bed' + (l.baths ? ' · 🛁 ' + l.baths + ' bath' : ' · 🛁 bath count not listed') + (l.type ? ' · ' + esc(l.type) : ''),\n    '📐 ' + (l.sqft !== null ? l.sqft.toLocaleString('en-GB') + ' sq ft' : 'size not listed'),\n    '📍 ' + esc(l.address) + (l.dist !== null ? ' (' + l.dist.toFixed(1) + ' mi)' : ''),\n    '🏢 ' + (l.agent ? esc(l.agent) + ' · ' : '') + l.site\n  ].join('\\n');\n  return { json: {\n    chatId: S.TELEGRAM_CHAT_ID, site: l.site, listing_key: l.id + '_' + l.price, match_key: l.match_key,\n    property_id: parseInt(String(l.id).replace(/[^0-9]/g, ''), 10), price: l.price, address: l.address,\n    url: l.url, photo: l.photo || '', caption, lat: Number(l.lat) || null, lng: Number(l.lng) || null, // map position, for the flood check\n    sourceErrors: errors.join(' | ')\n  } };\n});\n"
+      },
+      "id": "01154b16-5d5c-4015-a875-9b71810ed28d",
+      "name": "Search property sites",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "rowNotExists",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "house_hunt_seen"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "listing_key",
+              "keyValue": "={{ $json.listing_key }}"
+            },
+            {
+              "keyName": "match_key",
+              "keyValue": "={{ $json.match_key }}"
+            }
+          ]
+        }
+      },
+      "id": "bcc4ff7a-139d-437b-80cb-b4e25fa6099e",
+      "name": "New or price-changed only",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "id": "68e3a939-c296-4a12-a701-a2c28ac1a1ad",
+      "name": "Check flood risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Adds one flood line to each new listing's caption, from the Environment Agency's official flood data:\n//   🚨 a flood warning/alert is in force now for the house's area (or within NEARBY_KM)\n//   🌊 the house is inside an EA Flood Warning Area (river/sea flood risk) or a wider Flood Alert Area\n//   ❔ the check couldn't be done (no map position or EA service down)\n// Nothing is added when the house isn't in any flood area and nothing is in force nearby.\n// The data covers England only; turn FLOOD_CHECK off in Settings for searches in Scotland, Wales or NI.\nif (!$('Settings').first().json.FLOOD_CHECK) return $input.all();\n// ===== SETTINGS =====\nconst NEARBY_KM = 1;            // live warnings/alerts within this distance count as \"nearby\"\n// ====================\nconst API = 'https://environment.data.gov.uk/flood-monitoring/id/';\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst get = async url => {\n  for (let attempt = 1; ; attempt++) {\n    try { return await this.helpers.httpRequest({ url, json: true, timeout: 90000, headers: { 'User-Agent': 'house-hunt (n8n)' } }); }\n    catch (e) { if (attempt >= 2) throw e; await sleep(3000); }\n  }\n};\n\n// Ray casting; rings are [lng, lat] pairs as in GeoJSON\nconst inRing = (x, y, ring) => {\n  let c = false;\n  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {\n    const [x1, y1] = ring[i], [x2, y2] = ring[j];\n    if ((y1 > y) !== (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1) c = !c;\n  }\n  return c;\n};\nconst inGeometry = (x, y, g) => {\n  if (!g) return false;\n  const polys = g.type === 'MultiPolygon' ? g.coordinates : g.type === 'Polygon' ? [g.coordinates] : [];\n  return polys.some(p => inRing(x, y, p[0]) && !p.slice(1).some(h => inRing(x, y, h)));\n};\nconst isWarningArea = a => /FW/.test(a.notation);   // EA codes: ...FW... = Flood Warning Area, ...WA... = Flood Alert Area\nconst river = a => a.riverOrSea ? String(a.riverOrSea).split(',')[0].trim() : '';\n\nlet live = null;  // floodAreaID -> severity text, for warnings currently in force (null = couldn't fetch)\ntry {\n  live = new Map();\n  for (const f of (await get(API + 'floods')).items || []) if (f.severityLevel >= 1 && f.severityLevel <= 3) live.set(f.floodAreaID, f.severityLevel <= 2 ? 'Flood warning' : 'Flood alert');\n} catch (e) { live = null; }\n\nconst polygons = new Map();\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const j = { ...items[i].json };\n  let line = '';\n  try {\n    if (typeof j.lat !== 'number' || typeof j.lng !== 'number') throw new Error('no map position');\n    const areas = (await get(API + 'floodAreas?lat=' + j.lat + '&long=' + j.lng + '&dist=' + NEARBY_KM)).items || [];\n    const inside = [];\n    for (const a of areas) {\n      if (!polygons.has(a.notation)) polygons.set(a.notation, await get(String(a.polygon).replace(/^http:/, 'https:')));\n      if ((polygons.get(a.notation).features || []).some(f => inGeometry(j.lng, j.lat, f.geometry))) inside.push(a);\n    }\n    const warnArea = inside.find(isWarningArea);\n    const alertArea = inside.find(a => !isWarningArea(a));\n    const liveHere = live && inside.map(a => live.get(a.notation)).find(Boolean);\n    const liveNear = live && areas.map(a => live.get(a.notation)).find(Boolean);\n    const parts = [];\n    if (liveHere) parts.push('🚨 ' + liveHere + ' in force here now');\n    else if (liveNear) parts.push('🚨 ' + liveNear + ' in force nearby');\n    if (warnArea) parts.push('🌊 In an EA flood warning area' + (river(warnArea) ? ' (' + river(warnArea) + ')' : ''));\n    else if (alertArea) parts.push('🌊 In an EA flood alert area' + (river(alertArea) ? ' (' + river(alertArea) + ')' : ''));\n    if (live === null && !parts.length) throw new Error('live warnings unavailable');\n    line = parts.join('\\n');\n    j.flood = inside.map(a => a.notation).join(',') || 'none';\n  } catch (e) {\n    line = '❔ Flood risk not checked, more research may be needed';\n    j.flood = 'unchecked: ' + e.message;\n  }\n  if (line) {\n    // Straight after the address line\n    const lines = String(j.caption).split('\\n');\n    const at = lines.findIndex(l => l.startsWith('📍'));\n    lines.splice(at >= 0 ? at + 1 : lines.length, 0, line);\n    j.caption = lines.join('\\n');\n  }\n  out.push({ json: j, pairedItem: { item: i } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "has-photo",
+              "leftValue": "={{ $json.photo }}",
+              "operator": {
+                "operation": "notEmpty",
+                "singleValue": true,
+                "type": "string"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          }
+        },
+        "options": {}
+      },
+      "id": "8d3905f4-d7ba-47d1-8ec4-6d693de0ddfe",
+      "name": "Has photo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "={{ $json.chatId }}",
+        "file": "={{ $json.photo }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "=View on {{ $json.site }}",
+                    "additionalFields": {
+                      "url": "={{ $json.url }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "additionalFields": {
+          "caption": "={{ $json.caption }}",
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "b30d0351-83f4-4b01-a3b1-f867ce7f716a",
+      "name": "Send photo to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1344,
+        -112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "webhookId": "bb31fd44-5439-421a-b6f7-d9d4a30d255c",
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.caption }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "=View on {{ $json.site }}",
+                    "additionalFields": {
+                      "url": "={{ $json.url }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "114441eb-8d50-4dab-8a18-a18be5266637",
+      "name": "Send text to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1344,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "webhookId": "a173c6e5-685a-4e0d-bbd0-ab70f04a3aa5",
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "house_hunt_seen"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "listing_key": "={{ $('New or price-changed only').item.json.listing_key }}",
+            "property_id": "={{ $('New or price-changed only').item.json.property_id }}",
+            "price": "={{ $('New or price-changed only').item.json.price }}",
+            "address": "={{ $('New or price-changed only').item.json.address }}",
+            "url": "={{ $('New or price-changed only').item.json.url }}",
+            "match_key": "={{ $('New or price-changed only').item.json.match_key }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "listing_key",
+              "id": "listing_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "match_key",
+              "id": "match_key",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "property_id",
+              "id": "property_id",
+              "required": false,
+              "type": "number"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "price",
+              "id": "price",
+              "required": false,
+              "type": "number"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "address",
+              "id": "address",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "defaultMatch": false,
+              "display": true,
+              "displayName": "url",
+              "id": "url",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "2f782bc8-3934-4084-b8a6-e40af65a7935",
+      "name": "Mark as seen",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1568,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Every 2 hours (12pm-10pm)": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Search property sites",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search property sites": {
+      "main": [
+        [
+          {
+            "node": "New or price-changed only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New or price-changed only": {
+      "main": [
+        [
+          {
+            "node": "Check flood risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check flood risk": {
+      "main": [
+        [
+          {
+            "node": "Has photo?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has photo?": {
+      "main": [
+        [
+          {
+            "node": "Send photo to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send text to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send photo to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Mark as seen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send text to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Mark as seen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/London"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
